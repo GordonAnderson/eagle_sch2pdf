@@ -451,13 +451,61 @@ def text_display_angle(angle):
     return display_angle, flipped
 
 
+def text_anchor(rot_str, eagle_align=None, parent=None):
+    """Work out how an EAGLE text sits on its anchor point.
+
+    rot_str is the text's own rot (e.g. "R90", "MR0"), eagle_align its
+    align attribute ("bottom-left" when absent, "center", "top-right"...)
+    and parent the Transform of the part it belongs to, if its position is
+    relative to that part.
+
+    A mirrored text is not drawn with mirrored letters - it stays readable
+    but extends the other way from its anchor. So the text's own "along"
+    and "up" directions are followed through every rotation and mirror, and
+    then compared with the axes it is finally displayed on.
+
+    Returns (display_angle, halign, valign): halign is left/center/right
+    and valign bottom/center/top, naming the part of the displayed text
+    that sits on the anchor."""
+    angle, mirror = parse_rot(rot_str)
+    frames = [Transform(0, 0, angle, mirror)]
+    if parent is not None:
+        frames.append(Transform(0, 0, parent.angle, parent.mirror))
+
+    def world(vx, vy):
+        for f in frames:
+            vx, vy = f.apply(vx, vy)
+        return vx, vy
+
+    along = world(1.0, 0.0)
+    up = world(0.0, 1.0)
+    # Rounded so that float noise cannot tip an exact 90/270 into a flip.
+    raw = round(math.degrees(math.atan2(along[1], along[0])), 6) % 360.0
+    display_angle, h_swapped = text_display_angle(raw)
+    rad = math.radians(display_angle)
+    v_swapped = (up[0] * -math.sin(rad) + up[1] * math.cos(rad)) < 0
+
+    eagle_align = eagle_align or 'bottom-left'
+    if eagle_align == 'center':
+        valign, halign = 'center', 'center'
+    else:
+        valign, _, halign = eagle_align.partition('-')
+    if h_swapped:
+        halign = {'left': 'right', 'right': 'left'}.get(halign, halign)
+    if v_swapped:
+        valign = {'bottom': 'top', 'top': 'bottom'}.get(valign, valign)
+    return display_angle, halign, valign
+
+
 def draw_text(c, transform, x, y, text, size, layer, scale, align='left',
-              rot_override=None):
+              anchor=None):
+    """anchor is a text_anchor() result, for texts that carry their own
+    EAGLE rot/align. Without it (pin names and pad numbers) the text follows
+    the transform's angle, using align."""
     if not text:
         return
     lines = text.split('\n')
     p = transform.apply(x, y)
-    angle = rot_override if rot_override is not None else transform.angle
     c.saveState()
     c.setFillColor(layer_color(layer))
     font_size = max(float(size or 1.27), 0.6) * scale * TEXT_SIZE_BOOST
@@ -470,7 +518,17 @@ def draw_text(c, transform, x, y, text, size, layer, scale, align='left',
     # script did - leaves flipped text sitting on the wrong side of its
     # anchor, which is what caused many of the overlaps against
     # neighboring notes/labels.
-    display_angle, flipped = text_display_angle(angle)
+    if anchor is not None:
+        display_angle, effective_align, valign = anchor
+    else:
+        display_angle, flipped = text_display_angle(transform.angle)
+        # A 180-degree flip mirrors the local frame horizontally too, so
+        # whichever side the text was meant to grow toward swaps sides.
+        effective_align = align
+        if flipped:
+            effective_align = {'left': 'right', 'right': 'left',
+                               'center': 'center'}[align]
+        valign = 'top' if flipped else 'bottom'
     c.rotate(display_angle)
     c.setFont("Helvetica", font_size)
     # Compress width back down by (roughly) the inverse of the size boost,
@@ -481,11 +539,6 @@ def draw_text(c, transform, x, y, text, size, layer, scale, align='left',
     line_height = font_size * 1.05
     ascent = font_size * 0.75  # approx cap-height, for the flipped anchor
     n = len(lines)
-    # A 180-degree flip mirrors the local frame horizontally too, so
-    # whichever side the text was meant to grow toward swaps sides.
-    effective_align = align
-    if flipped:
-        effective_align = {'left': 'right', 'right': 'left', 'center': 'center'}[align]
     draw_fn = {
         'left': c.drawString,
         'right': c.drawRightString,
@@ -500,14 +553,14 @@ def draw_text(c, transform, x, y, text, size, layer, scale, align='left',
     for i, line in enumerate(lines):
         if not line:
             continue
-        if flipped:
-            # Same bottom-anchor rule, but for the mirrored (flipped)
-            # block: its top edge lands at the anchor, so line 0 (topmost,
+        ypos = (n - 1 - i) * line_height
+        if valign == 'top':
+            # The block's top edge lands at the anchor, so line 0 (the
             # first line of the text) sits at -ascent and each later line
             # goes further down/negative from there.
             ypos = -ascent - i * line_height
-        else:
-            ypos = (n - 1 - i) * line_height
+        elif valign == 'center':
+            ypos -= ((n - 1) * line_height + ascent) / 2
         draw_fn(0, ypos, line)
     c.restoreState()
 
@@ -679,13 +732,12 @@ def render_symbol(c, transform, prims, scale, show_pin_names=True, bbox=None,
                 text = DOC_VARS[text.upper().lstrip('>')]
             size = attrib.get('size', '1.27')
             layer = attrib.get('layer', '95')
-            rot_str = attrib.get('rot', '')
-            angle, _m = parse_rot(rot_str)
             if bbox is not None:
                 bbox_of_primitive(bbox, transform, tag, attrib)
             if c is not None:
                 draw_text(c, transform, x, y, text, size, layer, scale,
-                          rot_override=transform.apply_angle(angle))
+                          anchor=text_anchor(attrib.get('rot'),
+                                             attrib.get('align'), transform))
         elif tag == 'frame':
             if bbox is not None:
                 bbox_of_primitive(bbox, transform, tag, attrib)
@@ -768,13 +820,14 @@ def render_instance(c, lib: Library, parts, instance_attrib, scale, bbox=None,
             px, py = float(override.get('x', 0)), float(override.get('y', 0))
             size = override.get('size', '1.27')
             layer = override.get('layer', str(layer_default))
-            rot_a, _m = parse_rot(override.get('rot', ''))
+            anchor = text_anchor(override.get('rot'), override.get('align'))
             t = Transform.identity()
         elif placeholder is not None:
             px, py = float(placeholder.get('x', 0)), float(placeholder.get('y', 0))
             size = placeholder.get('size', '1.27')
             layer = placeholder.get('layer', str(layer_default))
-            rot_a, _m = parse_rot(placeholder.get('rot', ''))
+            anchor = text_anchor(placeholder.get('rot'),
+                                 placeholder.get('align'), inst_t)
             t = inst_t
         else:
             return
@@ -782,7 +835,7 @@ def render_instance(c, lib: Library, parts, instance_attrib, scale, bbox=None,
             bbox.add(*t.apply(px, py))
         if c is not None:
             draw_text(c, t, px, py, text, size, layer, scale,
-                      rot_override=t.apply_angle(rot_a))
+                      anchor=anchor)
 
     emit(name_pos, part_name, 95, 'NAME')
     if show_values:
@@ -805,12 +858,12 @@ def render_plain(c, plain_el, scale, bbox=None):
             text = (el.text or '').strip()
             size = attrib.get('size', '1.778')
             layer = attrib.get('layer', '97')
-            rot_str = attrib.get('rot', '')
-            angle, _m = parse_rot(rot_str)
             if bbox is not None:
                 bbox.add(*t.apply(x, y))
             if c is not None:
-                draw_text(c, t, x, y, text, size, layer, scale, rot_override=angle)
+                draw_text(c, t, x, y, text, size, layer, scale,
+                          anchor=text_anchor(attrib.get('rot'),
+                                             attrib.get('align')))
         elif tag == 'rectangle':
             x1, y1 = float(attrib['x1']), float(attrib['y1'])
             x2, y2 = float(attrib['x2']), float(attrib['y2'])
@@ -866,13 +919,12 @@ def render_nets(c, nets_el, scale, bbox=None):
                     x, y = float(attrib.get('x', 0)), float(attrib.get('y', 0))
                     size = attrib.get('size', '1.778')
                     layer = attrib.get('layer', '95')
-                    rot_str = attrib.get('rot', '')
-                    angle, _m = parse_rot(rot_str)
                     if bbox is not None:
                         bbox.add(x, y)
                     if c is not None:
                         draw_text(c, t, x, y, net_name, size, layer, scale,
-                                  rot_override=angle)
+                                  anchor=text_anchor(attrib.get('rot'),
+                                                     attrib.get('align')))
 
 
 def render_busses(c, busses_el, scale, bbox=None):
