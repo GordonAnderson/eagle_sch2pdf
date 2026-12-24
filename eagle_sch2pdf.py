@@ -6,7 +6,13 @@ Convert an EAGLE .sch (XML) schematic file into a PDF, one page per sheet,
 without needing the EAGLE application installed.
 
 Usage:
-    python3 eagle_sch2pdf.py input.sch [output.pdf]
+    python3 eagle_sch2pdf.py input.sch [output.pdf] [--values] [--no-edits]
+    python3 eagle_sch2pdf.py input.sch --edit [--values]
+
+--edit opens the schematic in the browser to move, rotate, reword or hide
+text and to add notes. That is saved in input.textpos.json next to the
+schematic (which is never modified) and applied to every later conversion;
+--no-edits ignores it.
 
 Supports EAGLE 6.x-9.x schematic XML. Renders:
   - part symbols (wires, pins, circles, rectangles, polygons, text)
@@ -30,6 +36,9 @@ import cmath
 import xml.etree.ElementTree as ET
 from reportlab.pdfgen import canvas
 from reportlab.lib.colors import Color
+from reportlab.pdfbase.pdfmetrics import stringWidth
+
+import text_edits
 
 MM_TO_PT = 72.0 / 25.4  # 1mm in PDF points
 
@@ -565,6 +574,40 @@ def draw_text(c, transform, x, y, text, size, layer, scale, align='left',
     c.restoreState()
 
 
+def put_text(c, bbox, texts, kind, key, x, y, text, size, layer, scale, anchor):
+    """Draw one movable text (name, value, net label or note) at sheet
+    position (x,y), after applying any adjustment made to it."""
+    edited = False
+    if texts is not None:
+        placed = texts.place(kind, key, x, y, text, size, layer, anchor)
+        if placed is None:
+            return
+        x, y, text, size, anchor, edited = placed
+    if bbox is not None:
+        bbox.add(x, y)
+        if edited:
+            # Adjusted text can end up outside the original drawing, so make
+            # the page large enough for all of it.
+            for px, py in text_corners(x, y, text, size, anchor):
+                bbox.add(px, py)
+    if c is not None:
+        draw_text(c, Transform.identity(), x, y, text, size, layer, scale,
+                  anchor=anchor)
+
+
+def text_corners(x, y, text, size, anchor):
+    """Corners in mm of the box draw_text() fills."""
+    angle, halign, valign = anchor
+    lines = text.split('\n')
+    fs = max(float(size or 1.27), 0.6) * TEXT_SIZE_BOOST
+    w = max(stringWidth(s, 'Helvetica', fs) for s in lines) / TEXT_SIZE_BOOST
+    h = (len(lines) - 1) * fs * 1.05 + fs * 0.75
+    x0 = {'left': 0, 'center': -w / 2, 'right': -w}[halign]
+    y0 = {'bottom': 0, 'center': -h / 2, 'top': -h}[valign]
+    t = Transform(x, y, angle)
+    return [t.apply(px, py) for px in (x0, x0 + w) for py in (y0, y0 + h)]
+
+
 def draw_pin(c, transform, pin_attrib, scale, show_names=True, pad=None):
     x = float(pin_attrib.get('x', 0))
     y = float(pin_attrib.get('y', 0))
@@ -754,7 +797,7 @@ def get_gate_symbol(lib: Library, library_name, deviceset, gate_name):
 
 
 def render_instance(c, lib: Library, parts, instance_attrib, scale, bbox=None,
-                     show_values=False):
+                     show_values=False, texts=None):
     part_name = instance_attrib.get('part')
     gate_name = instance_attrib.get('gate')
     x = float(instance_attrib.get('x', 0))
@@ -831,19 +874,21 @@ def render_instance(c, lib: Library, parts, instance_attrib, scale, bbox=None,
             t = inst_t
         else:
             return
-        if bbox is not None:
-            bbox.add(*t.apply(px, py))
-        if c is not None:
-            draw_text(c, t, px, py, text, size, layer, scale,
-                      anchor=anchor)
+        wx, wy = t.apply(px, py)
+        key = texts.key(override_key, part_name, gate_name) if texts else None
+        put_text(c, bbox, texts, override_key, key, wx, wy, text, size, layer,
+                 scale, anchor)
 
     emit(name_pos, part_name, 95, 'NAME')
+    value_text = instance_attrib.get('_value_override', part.get('value', ''))
     if show_values:
-        value_text = instance_attrib.get('_value_override', part.get('value', ''))
         emit(value_pos, value_text, 96, 'VALUE')
+    elif texts:
+        # Known but not shown, so its adjustment is not reported as lost.
+        texts.key('VALUE', part_name, gate_name)
 
 
-def render_plain(c, plain_el, scale, bbox=None):
+def render_plain(c, plain_el, scale, bbox=None, texts=None):
     for el in plain_el:
         tag = strip_ns(el.tag)
         attrib = dict(el.attrib)
@@ -858,12 +903,10 @@ def render_plain(c, plain_el, scale, bbox=None):
             text = (el.text or '').strip()
             size = attrib.get('size', '1.778')
             layer = attrib.get('layer', '97')
-            if bbox is not None:
-                bbox.add(*t.apply(x, y))
-            if c is not None:
-                draw_text(c, t, x, y, text, size, layer, scale,
-                          anchor=text_anchor(attrib.get('rot'),
-                                             attrib.get('align')))
+            key = (texts.key('NOTE', attrib.get('x', '0'), attrib.get('y', '0'),
+                             text) if texts else None)
+            put_text(c, bbox, texts, 'NOTE', key, x, y, text, size, layer, scale,
+                     text_anchor(attrib.get('rot'), attrib.get('align')))
         elif tag == 'rectangle':
             x1, y1 = float(attrib['x1']), float(attrib['y1'])
             x2, y2 = float(attrib['x2']), float(attrib['y2'])
@@ -888,7 +931,7 @@ def render_plain(c, plain_el, scale, bbox=None):
                 draw_frame(c, t, attrib, scale)
 
 
-def render_nets(c, nets_el, scale, bbox=None):
+def render_nets(c, nets_el, scale, bbox=None, texts=None):
     if nets_el is None:
         return
     t = Transform.identity()
@@ -919,12 +962,11 @@ def render_nets(c, nets_el, scale, bbox=None):
                     x, y = float(attrib.get('x', 0)), float(attrib.get('y', 0))
                     size = attrib.get('size', '1.778')
                     layer = attrib.get('layer', '95')
-                    if bbox is not None:
-                        bbox.add(x, y)
-                    if c is not None:
-                        draw_text(c, t, x, y, net_name, size, layer, scale,
-                                  anchor=text_anchor(attrib.get('rot'),
-                                                     attrib.get('align')))
+                    key = (texts.key('LABEL', net_name, attrib.get('x', '0'),
+                                     attrib.get('y', '0')) if texts else None)
+                    put_text(c, bbox, texts, 'LABEL', key, x, y, net_name, size,
+                             layer, scale, text_anchor(attrib.get('rot'),
+                                                       attrib.get('align')))
 
 
 def render_busses(c, busses_el, scale, bbox=None):
@@ -959,46 +1001,33 @@ def find_sheets(root):
     return []
 
 
-def convert(input_path, output_path, scale_pt_per_mm=3.0, margin_mm=10.0,
-            show_values=False):
-    tree = ET.parse(input_path)
-    root = tree.getroot()
+class Schematic:
+    """A parsed .sch file, ready to be drawn sheet by sheet."""
 
-    lib = parse_libraries(root)
-    parts = parse_parts(root)
-    sheets = find_sheets(root)
-    if not sheets:
-        raise RuntimeError("No <sheet> elements found - not a valid EAGLE schematic?")
+    def __init__(self, input_path):
+        self.path = input_path
+        root = ET.parse(input_path).getroot()
+        self.lib = parse_libraries(root)
+        self.parts = parse_parts(root)
+        self.sheets = find_sheets(root)
+        if not self.sheets:
+            raise RuntimeError(
+                "No <sheet> elements found - not a valid EAGLE schematic?")
 
-    c = canvas.Canvas(output_path)
+        self.drawing_name = os.path.splitext(os.path.basename(input_path))[0]
+        fmt = "%-m/%-d/%y %-I:%M %p"
+        now = datetime.datetime.now()
+        try:
+            mtime = datetime.datetime.fromtimestamp(os.path.getmtime(input_path))
+        except Exception:
+            mtime = now
+        self.last_date_time = mtime.strftime(fmt)
+        self.plot_date_time = now.strftime(fmt)
 
-    drawing_name = os.path.splitext(os.path.basename(input_path))[0]
-    try:
-        mtime = os.path.getmtime(input_path)
-        last_date_time = datetime.datetime.fromtimestamp(mtime).strftime(
-            "%-m/%-d/%y %-I:%M %p")
-    except Exception:
-        last_date_time = datetime.datetime.now().strftime("%-m/%-d/%y %-I:%M %p")
-    plot_date_time = datetime.datetime.now().strftime("%-m/%-d/%y %-I:%M %p")
-
-    for idx, sheet_el in enumerate(sheets):
-        DOC_VARS.clear()
-        DOC_VARS.update({
-            'DRAWING_NAME': drawing_name,
-            'SHEET': f"{idx + 1}/{len(sheets)}",
-            'LAST_DATE_TIME': last_date_time,
-            'PLOT_DATE_TIME': plot_date_time,
-        })
-        instances_el = sheet_el.find('instances')
-        plain_el = sheet_el.find('plain')
-        nets_el = sheet_el.find('nets')
-        busses_el = sheet_el.find('busses')
-
-        instance_attribs = []
-        if instances_el is not None:
-            for inst in instances_el:
-                if strip_ns(inst.tag) != 'instance':
-                    continue
+        self.instances = []
+        for sheet_el in self.sheets:
+            instance_attribs = []
+            for inst in sheet_el.iterfind('instances/instance'):
                 attrib = dict(inst.attrib)
                 overrides = {}
                 for child in inst:
@@ -1009,21 +1038,65 @@ def convert(input_path, output_path, scale_pt_per_mm=3.0, margin_mm=10.0,
                         overrides[aname] = dict(child.attrib)
                 attrib['_overrides'] = overrides
                 instance_attribs.append(attrib)
+            self.instances.append(instance_attribs)
 
-        # ---- pass 1: bounding box ----
-        bbox = BBox()
-        for attrib in instance_attribs:
-            render_instance(None, lib, parts, attrib, scale_pt_per_mm, bbox=bbox,
-                             show_values=show_values)
+    def draw_sheet(self, c, idx, scale, bbox=None, show_values=False, texts=None):
+        """Draw sheet idx (from 0) on c, or only measure it if c is None."""
+        DOC_VARS.clear()
+        DOC_VARS.update({
+            'DRAWING_NAME': self.drawing_name,
+            'SHEET': f"{idx + 1}/{len(self.sheets)}",
+            'LAST_DATE_TIME': self.last_date_time,
+            'PLOT_DATE_TIME': self.plot_date_time,
+        })
+        sheet_el = self.sheets[idx]
+        if texts:
+            texts.sheet = idx + 1
+        for attrib in self.instances[idx]:
+            render_instance(c, self.lib, self.parts, attrib, scale, bbox=bbox,
+                             show_values=show_values, texts=texts)
+        plain_el = sheet_el.find('plain')
         if plain_el is not None:
-            render_plain(None, plain_el, scale_pt_per_mm, bbox=bbox)
-        render_nets(None, nets_el, scale_pt_per_mm, bbox=bbox)
-        render_busses(None, busses_el, scale_pt_per_mm, bbox=bbox)
+            render_plain(c, plain_el, scale, bbox=bbox, texts=texts)
+        render_nets(c, sheet_el.find('nets'), scale, bbox=bbox, texts=texts)
+        render_busses(c, sheet_el.find('busses'), scale, bbox=bbox)
+        for n in (texts.sheet_notes() if texts else []):
+            anchor = (n['angle'], 'left', 'bottom')
+            if bbox is not None:
+                for px, py in text_corners(n['x'], n['y'], n['text'], n['size'],
+                                           anchor):
+                    bbox.add(px, py)
+            if c is not None:
+                draw_text(c, Transform.identity(), n['x'], n['y'], n['text'],
+                          n['size'], text_edits.NOTE_LAYER, scale, anchor=anchor)
 
+
+def convert(input_path, output_path, scale_pt_per_mm=3.0, margin_mm=10.0,
+            show_values=False, edits=None):
+    """Write the PDF. edits is a text_edits structure, or None to use the
+    schematic's own .textpos.json if it has one. Returns a list of messages
+    about text adjustments worth telling the user."""
+    sch = Schematic(input_path)
+    if edits is None:
+        edits = text_edits.load(text_edits.edits_path(input_path))
+    count = len(sch.sheets)
+
+    # ---- pass 1: bounding boxes ----
+    texts = text_edits.TextLayout(edits)
+    boxes = []
+    for idx in range(count):
+        bbox = BBox()
+        sch.draw_sheet(None, idx, scale_pt_per_mm, bbox=bbox,
+                       show_values=show_values, texts=texts)
         if not bbox.valid():
             bbox.add(0, 0)
             bbox.add(100, 100)
+        boxes.append(bbox)
 
+    # ---- pass 2: actual drawing ----
+    texts.start_pass()
+    c = canvas.Canvas(output_path)
+    for idx, bbox in enumerate(boxes):
         width_pt = (bbox.maxx - bbox.minx + 2 * margin_mm) * scale_pt_per_mm
         height_pt = (bbox.maxy - bbox.miny + 2 * margin_mm) * scale_pt_per_mm
         c.setPageSize((width_pt, height_pt))
@@ -1032,26 +1105,19 @@ def convert(input_path, output_path, scale_pt_per_mm=3.0, margin_mm=10.0,
         c.saveState()
         c.translate((-bbox.minx + margin_mm) * scale_pt_per_mm,
                     (-bbox.miny + margin_mm) * scale_pt_per_mm)
-
-        # ---- pass 2: actual drawing ----
-        for attrib in instance_attribs:
-            render_instance(c, lib, parts, attrib, scale_pt_per_mm,
-                             show_values=show_values)
-        if plain_el is not None:
-            render_plain(c, plain_el, scale_pt_per_mm)
-        render_nets(c, nets_el, scale_pt_per_mm)
-        render_busses(c, busses_el, scale_pt_per_mm)
-
+        sch.draw_sheet(c, idx, scale_pt_per_mm, show_values=show_values,
+                       texts=texts)
         c.restoreState()
 
         # sheet footer label
         c.setFont("Helvetica", 8)
         c.setFillColor(Color(0.4, 0.4, 0.4))
-        c.drawString(6, 6, f"Sheet {idx + 1} of {len(sheets)}  -  {input_path}")
+        c.drawString(6, 6, f"Sheet {idx + 1} of {count}  -  {input_path}")
 
         c.showPage()
 
     c.save()
+    return text_edits.report_lines(texts, count)
 
 
 def run_cli(args):
@@ -1060,10 +1126,23 @@ def run_cli(args):
         if flag in args:
             show_values = True
             args.remove(flag)
+    edit = '--edit' in args
+    no_edits = '--no-edits' in args
+    args = [a for a in args if a not in ('--edit', '--no-edits')]
+    if not args:
+        print("Give the .sch file to use, e.g. eagle_sch2pdf.py input.sch")
+        sys.exit(1)
     input_path = args[0]
     output_path = args[1] if len(args) > 1 else os.path.splitext(input_path)[0] + '.pdf'
-    convert(input_path, output_path, show_values=show_values)
+    if edit:
+        import text_editor
+        text_editor.run(input_path, output_path, show_values)
+        return
+    messages = convert(input_path, output_path, show_values=show_values,
+                       edits=text_edits.empty() if no_edits else None)
     print(f"Wrote {output_path}")
+    for m in messages:
+        print("  " + m)
 
 
 def _osascript(script):
@@ -1099,6 +1178,29 @@ def _ask_include_values_osascript():
     return out == 'Yes'
 
 
+def _ask_action_osascript():
+    """Returns 'convert', 'edit', or None if cancelled."""
+    script = ('button returned of (display dialog "Convert straight to PDF, or '
+              'open the schematic in your browser first to move, edit or add '
+              'text?" with title "EAGLE schematic to PDF" '
+              'buttons {"Cancel", "Adjust text", "Convert"} '
+              'default button "Convert" cancel button "Cancel")')
+    rc, out, _err = _osascript(script)
+    if rc != 0:
+        return None
+    return 'edit' if out == 'Adjust text' else 'convert'
+
+
+def _done_text(output_path, messages):
+    text = f"Saved:\n{output_path}"
+    if messages:
+        shown = messages[:8]
+        text += "\n\nText adjustments:\n" + "\n".join(shown)
+        if len(messages) > len(shown):
+            text += f"\n...and {len(messages) - len(shown)} more"
+    return text
+
+
 def _show_message_osascript(title, message, is_error=False):
     safe_message = message.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
     icon = ' with icon stop' if is_error else ''
@@ -1114,18 +1216,25 @@ def run_gui_osascript():
     if not input_path:
         return  # user cancelled - just exit quietly
 
+    action = _ask_action_osascript()
+    if action is None:
+        return
     include_values = _ask_include_values_osascript()
     output_path = os.path.splitext(input_path)[0] + '.pdf'
 
     try:
-        convert(input_path, output_path, show_values=include_values)
+        if action == 'edit':
+            import text_editor
+            text_editor.run(input_path, output_path, include_values)
+            return
+        messages = convert(input_path, output_path, show_values=include_values)
     except Exception as e:
         _show_message_osascript("Conversion failed",
                                  f"Could not convert this file:\n\n{e}",
                                  is_error=True)
         sys.exit(1)
 
-    _show_message_osascript("Done", f"Saved:\n{output_path}")
+    _show_message_osascript("Done", _done_text(output_path, messages))
 
 
 def run_gui_tkinter():
@@ -1143,6 +1252,13 @@ def run_gui_tkinter():
     if not input_path:
         return  # user cancelled - just exit quietly
 
+    adjust = messagebox.askyesnocancel(
+        "EAGLE schematic to PDF",
+        "Open the schematic in your browser first, to move, edit or add text?\n\n"
+        "Choose No to convert straight to PDF.", default='no')
+    if adjust is None:
+        return
+
     include_values = messagebox.askyesno(
         "Component values",
         'Include component values (e.g. "10K", "100uF") on the schematic?\n\n'
@@ -1152,12 +1268,16 @@ def run_gui_tkinter():
     output_path = os.path.splitext(input_path)[0] + '.pdf'
 
     try:
-        convert(input_path, output_path, show_values=include_values)
+        if adjust:
+            import text_editor
+            text_editor.run(input_path, output_path, include_values)
+            return
+        messages = convert(input_path, output_path, show_values=include_values)
     except Exception as e:
         messagebox.showerror("Conversion failed", f"Could not convert this file:\n\n{e}")
         sys.exit(1)
 
-    messagebox.showinfo("Done", f"Saved:\n{output_path}")
+    messagebox.showinfo("Done", _done_text(output_path, messages))
 
 
 def run_gui():

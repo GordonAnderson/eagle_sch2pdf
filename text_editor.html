@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Schematic text editor</title>
+<style>
+:root{--ink:#1d2321;--soft:#5d6864;--line:#cfd6d3;--bg:#e6eae8;--panel:#f7f9f8;--act:#0a5f8a;--warn:#a34700}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:grid;grid-template:auto 1fr/1fr 292px;font:14px/1.4 -apple-system,"Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);overflow:hidden}
+header{grid-column:1/3;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+header b{margin-right:6px}
+#status{margin-left:auto;color:var(--soft)}
+#status.bad{color:#b00020}
+button,select,input,textarea{font:inherit;color:inherit}
+button{padding:4px 10px;border:1px solid #b4bfba;border-radius:5px;background:#fff;cursor:pointer}
+button:hover:not(:disabled){border-color:var(--act)}
+button:disabled{opacity:.45;cursor:default}
+button.on{background:var(--act);border-color:var(--act);color:#fff}
+button.main{background:var(--act);border-color:var(--act);color:#fff}
+:focus-visible{outline:2px solid var(--act);outline-offset:1px}
+#stage{position:relative;overflow:hidden;min-width:0}
+svg{display:block;width:100%;height:100%;user-select:none;-webkit-user-select:none;touch-action:none;cursor:grab}
+svg.panning{cursor:grabbing} svg.adding{cursor:crosshair}
+svg text{font-family:Helvetica,"Liberation Sans",Arial,sans-serif;white-space:pre}
+#fixed{pointer-events:none}
+.item{cursor:move}
+.item .box{fill:transparent;pointer-events:all}
+.item:hover .box{fill:rgba(10,95,138,.13)}
+.item.sel .box{fill:rgba(10,95,138,.2);stroke:var(--act);stroke-width:1.2;vector-effect:non-scaling-stroke}
+.item.reworded .box{stroke:var(--warn);stroke-width:1.2;stroke-dasharray:4 3;vector-effect:non-scaling-stroke}
+#band{fill:rgba(10,95,138,.1);stroke:var(--act);vector-effect:non-scaling-stroke}
+aside{background:var(--panel);border-left:1px solid var(--line);padding:12px;overflow:auto}
+aside h2{font-size:14px;margin:0 0 6px}
+aside section{margin-bottom:18px}
+aside p{margin:0 0 8px;color:var(--soft)}
+label.f{display:block;margin:0 0 8px}
+label.f>*{display:block;width:100%;margin-top:2px;padding:4px 6px;border:1px solid #b4bfba;border-radius:5px;background:#fff}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.row{display:flex;gap:6px;flex-wrap:wrap}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:4px 0;border-top:1px solid var(--line)}
+li span{min-width:0;overflow-wrap:anywhere}
+li button{padding:1px 8px;flex:none}
+kbd{font:12px ui-monospace,Menlo,monospace;background:#fff;border:1px solid var(--line);border-radius:3px;padding:0 4px}
+#keys td{padding:2px 8px 2px 0;vertical-align:top}
+#inline{position:absolute;z-index:2;display:none;padding:6px;background:#fff;border:1px solid var(--act);border-radius:6px;box-shadow:0 3px 12px #0003}
+#inline textarea{display:block;width:260px;border:1px solid var(--line);border-radius:4px;padding:4px 6px}
+#inline small{color:var(--soft)}
+</style>
+</head>
+<body>
+<header>
+  <b id="name">Loading…</b><span id="tabs" class="row"></span>
+  <button id="add" title="N">Add note</button>
+  <button id="undo">Undo</button><button id="redo">Redo</button>
+  <button id="fit" title="F">Fit</button>
+  <label><input type="checkbox" id="values"> Values</label>
+  <span id="status" role="status"></span>
+  <button id="save" class="main">Save PDF</button>
+</header>
+<div id="stage">
+  <svg id="svg"><rect id="page" fill="#fff"/><g id="fixed"></g><g id="items"></g><rect id="band" visibility="hidden"/></svg>
+  <div id="inline"><textarea id="itext" rows="1" aria-label="Text"></textarea><small id="ihint"></small></div>
+</div>
+<aside>
+  <section id="selBox"></section>
+  <section id="lists"></section>
+  <section><h2>Controls</h2><table id="keys">
+    <tr><td>Drag</td><td>Move text (hold <kbd>Alt</kbd> for no grid)</td></tr>
+    <tr><td>Double-click</td><td>Edit text, or add a note on a blank spot</td></tr>
+    <tr><td><kbd>R</kbd></td><td>Rotate</td></tr>
+    <tr><td>Arrows</td><td>Nudge (<kbd>Shift</kbd> bigger, <kbd>Alt</kbd> finer)</td></tr>
+    <tr><td><kbd>Delete</kbd></td><td>Hide, or remove an added note</td></tr>
+    <tr><td><kbd>Shift</kbd></td><td>Click to add to selection, drag for a box</td></tr>
+    <tr><td>Drag blank</td><td>Pan; scroll wheel zooms</td></tr>
+  </table></section>
+</aside>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), NS='http://www.w3.org/2000/svg', GRID=0.635;
+const token=location.search, KIND={NAME:'Part name',VALUE:'Value',LABEL:'Net label',NOTE:'Note'};
+let D,S=0,E,items={},sel=new Set(),view,undo=[],redo=[],saved='',busy=false,adding=false,nid=0;
+const clone=o=>JSON.parse(JSON.stringify(o)), state=()=>JSON.stringify(E);
+const isAdded=id=>id[0]==='+';
+
+/* ---------- model: E.items holds changes to schematic text, E.notes added notes ---------- */
+function resolved(id){
+  if(isAdded(id)){const n=E.notes.find(n=>n.id===id);return n&&{...n,id,kind:'NOTE',h:'left',v:'bottom',color:D.noteColor}}
+  const b=items[id],e=E.items[id]||{}, r={...b,id};
+  r.x+=e.dx||0; r.y+=e.dy||0;
+  if(e.angle!=null)r.angle=e.angle;
+  if(e.size!=null)r.size=e.size;
+  if(e.text!=null){if(e.was===b.text)r.text=e.text;else r.stale=true}
+  r.hidden=!!e.hidden; r.reworded=b.kind!=='NOTE'&&r.text!==b.text;
+  return r;
+}
+function change(id,p){
+  if(isAdded(id)){Object.assign(E.notes.find(n=>n.id===id),p);return}
+  const b=items[id],e={...E.items[id]};
+  if('x'in p)e.dx=+(p.x-b.x).toFixed(4);
+  if('y'in p)e.dy=+(p.y-b.y).toFixed(4);
+  if('angle'in p)e.angle=p.angle;
+  if('size'in p)e.size=p.size;
+  if('text'in p){e.text=p.text;e.was=b.text}
+  if('hidden'in p)e.hidden=p.hidden;
+  if(!e.dx)delete e.dx; if(!e.dy)delete e.dy; if(!e.hidden)delete e.hidden;
+  if(e.angle===b.angle)delete e.angle; if(e.size===b.size)delete e.size;
+  if(e.text===b.text){delete e.text;delete e.was}
+  if(Object.keys(e).length)E.items[id]=e;else delete E.items[id];
+}
+function step(fn){const before=state();fn();commit(before)}
+function commit(before){if(state()!==before){undo.push(before);if(undo.length>200)undo.shift();redo=[]}refresh()}
+function timeTravel(from,to){if(!from.length)return;to.push(state());E=JSON.parse(from.pop());sel=new Set([...sel].filter(exists));refresh()}
+const exists=id=>isAdded(id)?E.notes.some(n=>n.id===id):!!items[id];
+
+/* ---------- drawing: must agree with draw_text() in eagle_sch2pdf.py ---------- */
+function el(t,a,p){const n=document.createElementNS(NS,t);for(const k in a)n.setAttribute(k,a[k]);if(p)p.append(n);return n}
+function placeNode(g,r){g.setAttribute('transform',`translate(${r.x*D.scale} ${-r.y*D.scale}) rotate(${-r.angle}) scale(${1/D.boost} 1)`)}
+function drawItem(id){
+  const old=$('items').querySelector(`[data-id="${CSS.escape(id)}"]`), r=exists(id)&&resolved(id);
+  const off=!r||r.hidden||(r.kind==='VALUE'&&!$('values').checked)||(isAdded(id)&&r.sheet!==S+1);
+  if(off){old&&old.remove();return}
+  const g=el('g',{class:'item'+(sel.has(id)?' sel':'')+(r.reworded?' reworded':''),'data-id':id});
+  placeNode(g,r);
+  const box=el('rect',{class:'box'},g), fs=Math.max(r.size,.6)*D.scale*D.boost, lh=fs*1.05, asc=fs*.75, L=r.text.split('\n'), n=L.length;
+  const t=el('g',{'font-size':fs,fill:r.color,'text-anchor':{left:'start',center:'middle',right:'end'}[r.h]},g);
+  L.forEach((s,i)=>{
+    let y=(n-1-i)*lh;
+    if(r.v==='top')y=-asc-i*lh; else if(r.v==='center')y-=((n-1)*lh+asc)/2;
+    el('text',{x:0,y:-y},t).textContent=s;
+  });
+  if(old)old.replaceWith(g);else $('items').append(g);
+  const b=t.getBBox(),pad=fs*.12;
+  for(const[k,v]of Object.entries({x:b.x-pad,y:b.y,width:Math.max(b.width,fs*.5)+2*pad,height:Math.max(b.height,fs)}))box.setAttribute(k,v);
+}
+function idsHere(){return[...D.sheets[S].items.map(i=>i.key),...E.notes.filter(n=>n.sheet===S+1).map(n=>n.id)]}
+function refresh(){
+  $('items').querySelectorAll('.item').forEach(g=>{if(!exists(g.dataset.id))g.remove()});
+  idsHere().forEach(drawItem); panel(); buttons();
+}
+function select(ids){const old=sel;sel=new Set(ids);new Set([...old,...sel]).forEach(id=>{const g=nodeOf(id);g&&g.classList.toggle('sel',sel.has(id))});panel()}
+const nodeOf=id=>$('items').querySelector(`[data-id="${CSS.escape(id)}"]`);
+function center(id){const b=nodeOf(id)?.querySelector('.box').getBoundingClientRect();return b&&toMM(b.x+b.width/2,b.y+b.height/2)}
+function showSheet(i){
+  closeInline(true);S=i;sel.clear();
+  $('fixed').innerHTML=D.sheets[i].svg;$('items').replaceChildren();
+  const[x0,y0,x1,y1]=D.sheets[i].box,k=D.scale;
+  for(const[a,v]of Object.entries({x:x0*k,y:-y1*k,width:(x1-x0)*k,height:(y1-y0)*k}))$('page').setAttribute(a,v);
+  [...$('tabs').children].forEach((b,j)=>b.classList.toggle('on',j===i));
+  fit();refresh();
+}
+
+/* ---------- view ---------- */
+function setView(){$('svg').setAttribute('viewBox',`${view.x} ${view.y} ${$('stage').clientWidth/view.z} ${$('stage').clientHeight/view.z}`)}
+function fit(){
+  const[x0,y0,x1,y1]=D.sheets[S].box,k=D.scale,w=$('stage').clientWidth,h=$('stage').clientHeight;
+  const z=Math.max(.01,Math.min(w/((x1-x0)*k),h/((y1-y0)*k))*.98);
+  view={z,x:(x0+x1)/2*k-w/2/z,y:-(y0+y1)/2*k-h/2/z};setView();
+}
+function toSvg(cx,cy){const r=$('stage').getBoundingClientRect();return[view.x+(cx-r.x)/view.z,view.y+(cy-r.y)/view.z]}
+function toMM(cx,cy){const[x,y]=toSvg(cx,cy);return[x/D.scale,-y/D.scale]}
+$('stage').addEventListener('wheel',ev=>{
+  if(ev.target.closest('#inline'))return;
+  ev.preventDefault();closeInline(true);
+  const[sx,sy]=toSvg(ev.clientX,ev.clientY),r=$('stage').getBoundingClientRect();
+  const f=Math.exp(-Math.max(-60,Math.min(60,ev.deltaY*(ev.deltaMode?20:1)))*(ev.ctrlKey?.012:.004));
+  view.z=Math.max(.05,Math.min(40,view.z*f));
+  view.x=sx-(ev.clientX-r.x)/view.z;view.y=sy-(ev.clientY-r.y)/view.z;setView();
+},{passive:false});
+addEventListener('resize',()=>D&&setView());
+
+/* ---------- pointer ---------- */
+let drag=null,lastTap=null;
+$('svg').addEventListener('pointerdown',ev=>{
+  if(ev.button>1||!D)return;
+  const wasOpen=closeInline(true);
+  const id=ev.button===0&&ev.target.closest('.item')?.dataset.id, now=performance.now();
+  const twice=lastTap&&now-lastTap.t<450&&Math.hypot(ev.clientX-lastTap.x,ev.clientY-lastTap.y)<6&&!ev.shiftKey;
+  lastTap=twice?null:{t:now,x:ev.clientX,y:ev.clientY};
+  if(adding&&!id){setAdding(false);ev.preventDefault();addNote(ev.clientX,ev.clientY);return}
+  setAdding(false);
+  if(twice&&ev.button===0&&!wasOpen){ev.preventDefault();if(id){select([id]);openInline(id)}else addNote(ev.clientX,ev.clientY);return}
+  document.activeElement?.blur();
+  $('svg').setPointerCapture(ev.pointerId);
+  const at={x:ev.clientX,y:ev.clientY};
+  if(id){
+    if(ev.shiftKey){const s=new Set(sel);s.has(id)?s.delete(id):s.add(id);select(s);return}
+    if(!sel.has(id))select([id]);
+    drag={mode:'move',at,id,before:state(),from:new Map([...sel].map(i=>[i,resolved(i)])),moved:false};
+  }else if(ev.shiftKey)drag={mode:'band',at};
+  else drag={mode:'pan',at,vx:view.x,vy:view.y,moved:false};
+});
+$('svg').addEventListener('pointermove',ev=>{
+  if(!drag)return;
+  const dx=ev.clientX-drag.at.x,dy=ev.clientY-drag.at.y;
+  if(!drag.moved&&Math.hypot(dx,dy)<3)return;
+  drag.moved=true;
+  if(drag.mode==='pan'){$('svg').classList.add('panning');view.x=drag.vx-dx/view.z;view.y=drag.vy-dy/view.z;setView()}
+  else if(drag.mode==='move'){
+    const g=v=>ev.altKey?v:Math.round(v/GRID)*GRID,mx=g(dx/view.z/D.scale),my=g(-dy/view.z/D.scale);
+    drag.from.forEach((r,id)=>{change(id,{x:r.x+mx,y:r.y+my});const n=nodeOf(id);n&&placeNode(n,resolved(id))});
+  }else{
+    const[a,b]=toSvg(drag.at.x,drag.at.y),[c,d]=toSvg(ev.clientX,ev.clientY);
+    for(const[k,v]of Object.entries({x:Math.min(a,c),y:Math.min(b,d),width:Math.abs(c-a),height:Math.abs(d-b),visibility:'visible'}))$('band').setAttribute(k,v);
+  }
+});
+function endDrag(ev){
+  if(!drag)return;const d=drag;drag=null;
+  $('svg').classList.remove('panning');$('band').setAttribute('visibility','hidden');
+  if(d.mode==='move')commit(d.before);
+  else if(d.mode==='pan'){if(!d.moved)select([])}
+  else if(d.moved){
+    const x0=Math.min(d.at.x,ev.clientX),x1=Math.max(d.at.x,ev.clientX),y0=Math.min(d.at.y,ev.clientY),y1=Math.max(d.at.y,ev.clientY);
+    const hit=[...$('items').children].filter(g=>{const b=g.querySelector('.box').getBoundingClientRect();return b.x>=x0&&b.right<=x1&&b.y>=y0&&b.bottom<=y1});
+    select([...sel,...hit.map(g=>g.dataset.id)]);
+  }
+}
+$('svg').addEventListener('pointerup',endDrag);$('svg').addEventListener('pointercancel',endDrag);
+
+/* ---------- actions ---------- */
+function setAdding(v){adding=v;$('add').classList.toggle('on',v);$('svg').classList.toggle('adding',v)}
+function addNote(cx,cy){
+  let[x,y]=toMM(cx,cy);x=Math.round(x/GRID)*GRID;y=Math.round(y/GRID)*GRID;
+  const before=state(),id='+'+(++nid);
+  E.notes.push({id,sheet:S+1,x,y,angle:0,size:1.778,text:''});
+  drawItem(id);select([id]);openInline(id,before);
+}
+function rotate(ids){step(()=>ids.forEach(id=>{
+  const r=resolved(id),c=center(id),next=[90,270,360].find(a=>a>r.angle)%360;
+  change(id,{angle:next});drawItem(id);
+  const c2=center(id);                       // turn about the middle of the text
+  if(c&&c2){const q=resolved(id);change(id,{x:q.x+c[0]-c2[0],y:q.y+c[1]-c2[1]})}
+}))}
+function remove(ids){step(()=>{ids.forEach(id=>{if(isAdded(id))E.notes=E.notes.filter(n=>n.id!==id);else change(id,{hidden:true})});sel.clear()})}
+function reset(ids){step(()=>ids.forEach(id=>delete E.items[id]))}
+function nudge(ids,x,y){step(()=>ids.forEach(id=>{const r=resolved(id);change(id,{x:r.x+x,y:r.y+y})}))}
+
+/* ---------- inline text box ---------- */
+let inl=null;
+function openInline(id,before){
+  const r=resolved(id);inl={id,before:before||state(),isNew:!!before,start:r.text};
+  const b=nodeOf(id).getBoundingClientRect(),s=$('stage').getBoundingClientRect(),box=$('inline');
+  $('itext').value=r.text;$('itext').rows=r.kind==='NOTE'?3:1;
+  $('ihint').textContent=r.kind==='NOTE'?'Click outside to finish, Esc to cancel':'Enter to finish, Esc to cancel. Changes the PDF only.';
+  box.style.display='block';
+  box.style.left=Math.max(4,Math.min(b.x-s.x,s.width-box.offsetWidth-4))+'px';
+  const below=b.bottom-s.y+8;box.style.top=Math.max(4,below+box.offsetHeight>s.height?b.y-s.y-box.offsetHeight-8:below)+'px';
+  $('itext').focus();$('itext').select();
+}
+function closeInline(keep){
+  if(!inl)return false;const{id,before,isNew}=inl;inl=null;$('inline').style.display='none';
+  const text=$('itext').value;
+  if(!keep)E=JSON.parse(before);
+  else if(!text.trim()){if(isAdded(id))E.notes=E.notes.filter(n=>n.id!==id);else{E=JSON.parse(before);change(id,{hidden:true})}}
+  sel=new Set([...sel].filter(exists));
+  commit(before);return true;
+}
+$('itext').addEventListener('input',()=>{change(inl.id,{text:$('itext').value});drawItem(inl.id)});
+$('itext').addEventListener('keydown',ev=>{
+  ev.stopPropagation();
+  const cmd=ev.metaKey||ev.ctrlKey;
+  if(ev.key==='Escape')closeInline(false);
+  else if(ev.key==='Enter'&&!ev.isComposing&&(cmd||resolved(inl.id).kind!=='NOTE')){ev.preventDefault();closeInline(true)}
+  else if(cmd&&ev.key.toLowerCase()==='s'){ev.preventDefault();save()}
+});
+
+/* ---------- side panel ---------- */
+function h(tag,props,...kids){const n=document.createElement(tag);Object.assign(n,props||{});n.append(...kids);return n}
+function panel(){
+  const ids=[...sel],box=$('selBox');box.replaceChildren();
+  if(!ids.length)box.append(h('h2',{textContent:'Nothing selected'}),h('p',{textContent:'Click a name, value, net label or note.'}));
+  else{
+    const r=resolved(ids[0]),one=ids.length===1;
+    box.append(h('h2',{textContent:one?(isAdded(ids[0])?'Added note':KIND[r.kind]+(r.kind==='NAME'||r.kind==='VALUE'?' of '+ids[0].split('|')[1]:'')):ids.length+' texts selected'}));
+    if(one){
+      const t=h('textarea',{id:'ptext',rows:r.kind==='NOTE'?3:1,value:r.text});
+      t.onchange=()=>{const v=t.value;if(!v.trim())remove(ids);else step(()=>change(ids[0],{text:r.kind==='NOTE'?v:v.replace(/\n/g,' ')}))};
+      box.append(h('label',{className:'f'},'Text',t));
+      if(r.reworded)box.append(h('p',{textContent:`The schematic says "${items[ids[0]].text}". Your change shows in the PDF only.`,style:'color:var(--warn)'}));
+      if(r.stale)box.append(h('p',{textContent:`The schematic text changed from "${E.items[ids[0]].was}", so your rewording is not used.`,style:'color:var(--warn)'}));
+    }
+    const size=h('input',{type:'number',step:.1,min:.6,max:100,value:+r.size.toFixed(3)});
+    size.onchange=()=>{const v=+size.value;if(v>=.6&&v<=100)step(()=>ids.forEach(i=>change(i,{size:v})));else size.value=r.size};
+    const ang=h('select',{});[[0,'Across'],[90,'Reads up'],[270,'Reads down']].forEach(([v,t])=>ang.append(new Option(t,v)));
+    if(![0,90,270].includes(r.angle))ang.append(new Option(r.angle+'°',r.angle));
+    ang.value=r.angle;ang.onchange=()=>step(()=>ids.forEach(i=>change(i,{angle:+ang.value})));
+    box.append(h('div',{className:'two'},h('label',{className:'f'},'Size (mm)',size),h('label',{className:'f'},'Direction',ang)));
+    const own=ids.filter(i=>!isAdded(i));
+    box.append(h('div',{className:'row'},
+      h('button',{textContent:'Rotate',onclick:()=>rotate(ids)}),
+      h('button',{textContent:own.length?'Hide':'Delete',onclick:()=>remove(ids)}),
+      h('button',{textContent:'Reset',disabled:!own.some(i=>E.items[i]),onclick:()=>reset(own)})));
+  }
+  const lists=$('lists');lists.replaceChildren();
+  const add=(title,rows,note)=>{if(!rows.length)return;lists.append(h('h2',{textContent:`${title} (${rows.length})`}));if(note)lists.append(h('p',{textContent:note}));
+    const u=h('ul',{style:'margin-bottom:16px'});rows.forEach(([t,b,f])=>u.append(h('li',{},h('span',{textContent:t}),h('button',{textContent:b,onclick:f}))));lists.append(u)};
+  const all=Object.keys(E.items),sheetOf=id=>D.sheets.findIndex(s=>s.items.some(i=>i.key===id));
+  const label=id=>({NAME:'Name',VALUE:'Value',LABEL:'Net',NOTE:'Note'})[id.split('|')[0]]+' '+(/^(NAME|VALUE)/.test(id)?id.split('|')[1]:'');
+  const go=id=>{const s=sheetOf(id);if(s!==S)showSheet(s);if(items[id].kind==='VALUE'&&!$('values').checked){$('values').checked=true;refresh()}select([id])};
+  add('Reworded',all.filter(i=>items[i]&&resolved(i).reworded).map(i=>[`${label(i)} ${items[i].text} → ${resolved(i).text}`,'Show',()=>go(i)]),'These differ from the schematic.');
+  add('Rewording not used',all.filter(i=>items[i]&&resolved(i).stale).map(i=>[`${label(i)}: "${E.items[i].was}" is now "${items[i].text}"`,'Discard',()=>step(()=>{delete E.items[i].text;delete E.items[i].was;change(i,{})})]),'The schematic changed after you reworded these.');
+  add('Hidden',all.filter(i=>items[i]&&resolved(i).hidden).map(i=>[`${label(i)} ${items[i].text}`,'Restore',()=>{step(()=>change(i,{hidden:false}));go(i)}]));
+  const lost=all.filter(i=>!items[i]).map(i=>[i.split('|').slice(0,3).join(' '),'Discard',()=>step(()=>delete E.items[i])]);
+  E.notes.filter(n=>n.sheet>D.sheets.length).forEach(n=>lost.push([`Added note "${n.text}"`,'Discard',()=>step(()=>{E.notes=E.notes.filter(m=>m!==n&&m.id!==n.id)})]));
+  add('No longer in the schematic',lost,'Kept in the file but not applied.');
+}
+const snapshot=()=>state()+$('values').checked;
+function buttons(){
+  $('undo').disabled=!undo.length;$('redo').disabled=!redo.length;
+  if(!busy&&!$('status').classList.contains('bad'))$('status').textContent=snapshot()===saved?$('status').dataset.ok||'':'Unsaved changes';
+}
+
+/* ---------- save ---------- */
+function clean(){return{version:1,items:E.items,notes:E.notes.map(({id,...n})=>n)}}
+function stopped(){
+  const st=$('status');st.className='bad';st.textContent='The program behind this page has stopped, so it can no longer save. ';
+  if(snapshot()!==saved)st.append(h('button',{textContent:'Download '+D.editsFile,title:'Put this file next to the schematic to keep your changes',onclick:()=>{
+    h('a',{href:URL.createObjectURL(new Blob([JSON.stringify(clean(),null,1)])),download:D.editsFile}).click()}}));
+}
+async function save(){
+  if(busy)return;closeInline(true);document.activeElement?.blur();
+  busy=true;$('save').disabled=true;const st=$('status');st.className='';st.textContent='Saving…';
+  const snap=snapshot();
+  try{
+    const r=await fetch('/save'+token,{method:'POST',body:JSON.stringify({edits:clean(),showValues:$('values').checked})}),j=await r.json();
+    if(!r.ok)throw Error(j.error);
+    saved=snap;st.dataset.ok='Saved '+D.pdf;st.title=j.messages.join('\n');
+  }catch(e){
+    st.className='bad';
+    if(e instanceof TypeError)stopped();
+    else st.textContent='Not saved: '+e.message;
+  }
+  busy=false;$('save').disabled=false;buttons();
+}
+
+/* ---------- controls ---------- */
+$('undo').onclick=()=>{closeInline(true);timeTravel(undo,redo)};$('redo').onclick=()=>{closeInline(true);timeTravel(redo,undo)};
+$('fit').onclick=fit;$('save').onclick=save;$('add').onclick=()=>{closeInline(true);setAdding(!adding)};
+$('values').onchange=()=>{sel=new Set([...sel].filter(i=>!i.startsWith('VALUE|')||$('values').checked));refresh()};
+addEventListener('keydown',ev=>{
+  if(!D)return;const cmd=ev.metaKey||ev.ctrlKey,k=ev.key.toLowerCase();
+  if(cmd&&k==='s'){ev.preventDefault();save();return}
+  if(ev.target.matches('input:not([type=checkbox]),textarea,select'))return;
+  if(cmd&&k==='z'){ev.preventDefault();ev.shiftKey?timeTravel(redo,undo):timeTravel(undo,redo);return}
+  if(cmd&&k==='y'){ev.preventDefault();timeTravel(redo,undo);return}
+  if(cmd||drag)return;
+  if(k==='escape'){setAdding(false);select([])}
+  else if(k==='n')setAdding(true);else if(k==='f')fit();
+  else if(sel.size){
+    const ids=[...sel],s=ev.altKey?.1:ev.shiftKey?GRID*4:GRID,a={arrowleft:[-s,0],arrowright:[s,0],arrowup:[0,s],arrowdown:[0,-s]}[k];
+    if(a){ev.preventDefault();nudge(ids,...a)}
+    else if(k==='r')rotate(ids);
+    else if(k==='delete'||k==='backspace'){ev.preventDefault();remove(ids)}
+  }
+});
+addEventListener('beforeunload',ev=>{if(D&&(inl||snapshot()!==saved))ev.preventDefault()});
+// Held open while this page exists; the program stops when it ends. If it ends
+// first, the program has stopped, and saving would fail.
+fetch('/alive'+token).then(async r=>{const d=r.body.getReader();while(!(await d.read()).done);}).catch(()=>{}).then(()=>{
+  if(D)stopped();
+});
+addEventListener('pageshow',ev=>{if(ev.persisted)location.reload()});
+
+(async()=>{
+  try{
+    const r=await fetch('/data'+token),j=await r.json();if(!r.ok)throw Error(j.error);
+    D=j;E=clone(D.edits);E.notes.forEach(n=>n.id='+'+(++nid));
+    D.sheets.forEach(s=>s.items.forEach(i=>items[i.key]=i));
+    document.title=$('name').textContent=D.name;$('values').checked=D.showValues;
+    if(D.sheets.length>1)D.sheets.forEach((_,i)=>$('tabs').append(h('button',{textContent:'Sheet '+(i+1),onclick:()=>showSheet(i)})));
+    saved=snapshot();showSheet(0);
+  }catch(e){$('name').textContent='Could not open the schematic: '+e.message}
+})();
+</script>
+</body>
+</html>
