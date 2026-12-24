@@ -4,7 +4,8 @@ text_editor.py - browser-based text editor for eagle_sch2pdf.
 Serves one page from this computer only (127.0.0.1, random port, random
 token) showing the schematic drawn by the same code that writes the PDF.
 Saving writes the .textpos.json file and the PDF. The server stops when the
-page is closed.
+page says it is being closed - never because the page has gone quiet, since
+browsers drop connections of pages that are still open and being worked in.
 """
 
 import hmac
@@ -12,7 +13,7 @@ import json
 import os
 import secrets
 import threading
-import time
+import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape, quoteattr
@@ -188,7 +189,7 @@ class EditorServer(ThreadingHTTPServer):
         self.show_values = show_values
         self.token = secrets.token_urlsafe(24)
         self.lock = threading.Lock()
-        self.pages = 0       # open pages, each holding a /alive connection
+        self.pages = set()   # ids of pages that have not said goodbye
         self.pages_lock = threading.Lock()
         self.closing = None
         # Read it once now, so a bad schematic or adjustments file is
@@ -199,26 +200,28 @@ class EditorServer(ThreadingHTTPServer):
     def url(self):
         return f"http://127.0.0.1:{self.server_port}/?t={self.token}"
 
-    def page_opened(self):
+    def page_open(self, page):
         with self.pages_lock:
-            self.pages += 1
+            self.pages.add(page)
             if self.closing:
                 self.closing.cancel()
                 self.closing = None
 
-    def page_closed(self):
+    def page_closed(self, page):
         with self.pages_lock:
-            self.pages -= 1
-            if self.pages == 0:
+            if page not in self.pages:
+                return
+            self.pages.remove(page)
+            if not self.pages:
                 self.closing = threading.Timer(CLOSE_GRACE_S, self.stop_if_unused)
                 self.closing.daemon = True
                 self.closing.start()
 
     def stop_if_unused(self):
-        with self.pages_lock:
-            if self.pages:
-                return
         with self.lock:  # let a save in progress finish
+            with self.pages_lock:
+                if self.pages:
+                    return
             self.shutdown()
 
     def save(self, body):
@@ -256,7 +259,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _allowed(self):
         """Only our own page may talk to this server."""
         host_ok = self.headers.get('Host') == f"127.0.0.1:{self.server.server_port}"
-        token = self.path.partition('?t=')[2]
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        token = query.get('t', [''])[0]
+        self.page = query.get('page', [''])[0][:64]
         if host_ok and hmac.compare_digest(token.encode(),
                                            self.server.token.encode()):
             return True
@@ -276,30 +281,13 @@ class _Handler(BaseHTTPRequestHandler):
                 s = self.server
                 self._reply(200, page_data(s.input_path, s.output_path,
                                            s.show_values))
-            elif route == '/alive':
-                self._hold_open()
+            elif route == '/ping':
+                self.server.page_open(self.page)
+                self._reply(200, {})
             else:
                 self._reply(404, {'error': 'Not found'})
         except Exception as e:
             self._reply(500, {'error': str(e)})
-
-    def _hold_open(self):
-        """The page keeps this request open for as long as it exists, so a
-        failed write means it was closed (or the browser quit)."""
-        self.server.page_opened()
-        try:
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/octet-stream')
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            while True:
-                self.wfile.write(b'.')
-                self.wfile.flush()
-                time.sleep(0.5)
-        except OSError:
-            pass
-        finally:
-            self.server.page_closed()
 
     def do_POST(self):
         if not self._allowed():
@@ -312,6 +300,9 @@ class _Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(size)
             if route == '/save':
                 self._reply(200, {'messages': self.server.save(json.loads(body))})
+            elif route == '/closed':
+                self._reply(200, {})
+                self.server.page_closed(self.page)
             else:
                 self._reply(404, {'error': 'Not found'})
         except Exception as e:
@@ -322,6 +313,7 @@ def run(input_path, output_path, show_values=False, open_browser=True):
     server = EditorServer(input_path, output_path, show_values)
     print(f"Editing text of {os.path.basename(input_path)} in your browser.")
     print("Leave this window open; it finishes when you close the page.")
+    print("(If it ever does not, save in the page and then close this window.)")
     print(f"If the page did not open, go to: {server.url}", flush=True)
     if open_browser:
         webbrowser.open(server.url)

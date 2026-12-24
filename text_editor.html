@@ -169,11 +169,13 @@ $('stage').addEventListener('wheel',ev=>{
   view.x=sx-(ev.clientX-r.x)/view.z;view.y=sy-(ev.clientY-r.y)/view.z;setView();
 },{passive:false});
 addEventListener('resize',()=>D&&setView());
+// Chrome's own menu here only offers things like Back, Reload and Save as.
+$('svg').addEventListener('contextmenu',ev=>ev.preventDefault());
 
 /* ---------- pointer ---------- */
 let drag=null,lastTap=null;
 $('svg').addEventListener('pointerdown',ev=>{
-  if(ev.button>1||!D)return;
+  if(ev.button>1||!D||(ev.ctrlKey&&ev.button===0))return;  // Ctrl-click is a right-click on a Mac
   const wasOpen=closeInline(true);
   const id=ev.button===0&&ev.target.closest('.item')?.dataset.id, now=performance.now();
   const twice=lastTap&&now-lastTap.t<450&&Math.hypot(ev.clientX-lastTap.x,ev.clientY-lastTap.y)<6&&!ev.shiftKey;
@@ -320,7 +322,7 @@ function stopped(){
 }
 async function save(){
   if(busy)return;closeInline(true);document.activeElement?.blur();
-  busy=true;$('save').disabled=true;const st=$('status');st.className='';st.textContent='Saving…';
+  busy=true;$('save').disabled=true;const st=$('status');st.className='';st.textContent='Saving…';misses=0;
   const snap=snapshot();
   try{
     const r=await fetch('/save'+token,{method:'POST',body:JSON.stringify({edits:clean(),showValues:$('values').checked})}),j=await r.json();
@@ -355,11 +357,19 @@ addEventListener('keydown',ev=>{
   }
 });
 addEventListener('beforeunload',ev=>{if(D&&(inl||snapshot()!==saved))ev.preventDefault()});
-// Held open while this page exists; the program stops when it ends. If it ends
-// first, the program has stopped, and saving would fail.
-fetch('/alive'+token).then(async r=>{const d=r.body.getReader();while(!(await d.read()).done);}).catch(()=>{}).then(()=>{
-  if(D)stopped();
-});
+// Tell the program this page is open, and again when it closes. A missed ping is
+// harmless: the program only stops on the goodbye, which a reload takes back.
+const PAGE='&page='+Math.random().toString(36).slice(2)+Date.now().toString(36);
+let misses=0;
+async function ping(){
+  try{
+    const r=await fetch('/ping'+token+PAGE);if(!r.ok)throw 0;
+    if(misses>1&&!busy){$('status').className='';D&&buttons()}
+    misses=0;
+  }catch{if(++misses===2&&D&&!busy)stopped()}
+}
+ping();setInterval(ping,3000);
+addEventListener('pagehide',()=>navigator.sendBeacon('/closed'+token+PAGE));
 addEventListener('pageshow',ev=>{if(ev.persisted)location.reload()});
 
 (async()=>{
